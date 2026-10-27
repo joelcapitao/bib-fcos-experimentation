@@ -34,11 +34,15 @@ spec:
     value: quay.io/konflux-fedora/coreos-tenant/fedora-coreos-rawhide@sha256:f15701a679032acb6ce43e7b73a64318b6c15b566eea5c3cd048cad3c5852dad
   - name: bootc-target-ref
     value: quay.io/fedora/fedora-coreos:rawhide
+  - name: build-platforms
+    value:
+      - linux/x86_64
+      - linux/arm64
   pipelineSpec:
     description: |
       This pipeline builds Fedora CoreOS disk images (qemu, metal, etc.) for
-      multiple artifacts within a single architecture, then assembles them
-      into an OCI index.
+      multiple artifacts and architectures, then assembles them into an OCI
+      index.
 
       The OCI index uses custom platform metadata (platform.os=<artifact>)
       to identify each disk image type, allowing retrieval with:
@@ -71,6 +75,9 @@ spec:
     - description: Bootc container reference recorded as the guest's update source.
       name: bootc-target-ref
       type: string
+    - description: List of platforms to build the images on.
+      name: build-platforms
+      type: array
     tasks:
     - name: init
       params:
@@ -109,26 +116,28 @@ spec:
       workspaces:
       - name: basic-auth
         workspace: git-auth
-    - name: build-disk-images
+    - matrix:
+        params:
+          - name: PLATFORM
+            value: $(params.build-platforms)
+      name: build-disk-images
       runAfter:
       - clone-repository
       taskRef:
         name: image-builder
       params:
-      - name: PLATFORM
-        value: linux/amd64
-      - name: ARTIFACTS_FILE
-        value: artifacts.yaml
-      - name: SOURCE_IMAGE
-        value: $(params.source-image)
-      - name: BOOTC_TARGET_REF
-        value: $(params.bootc-target-ref)
-      - name: OUTPUT_IMAGE
-        value: $(params.output-image)-linux-amd64
-      - name: OUTPUT_NAME
-        value: $(params.output-name)
-      - name: SOURCE_ARTIFACT
-        value: $(tasks.clone-repository.results.SOURCE_ARTIFACT)
+        - name: ARTIFACTS_FILE
+          value: artifacts.yaml
+        - name: SOURCE_IMAGE
+          value: $(params.source-image)
+        - name: BOOTC_TARGET_REF
+          value: $(params.bootc-target-ref)
+        - name: OUTPUT_IMAGE
+          value: $(params.output-image)
+        - name: OUTPUT_NAME
+          value: $(params.output-name)
+        - name: SOURCE_ARTIFACT
+          value: $(tasks.clone-repository.results.SOURCE_ARTIFACT)
     - name: build-disk-image-index
       runAfter:
       - build-disk-images
@@ -139,7 +148,7 @@ spec:
         value: $(params.output-image)
       - name: IMAGES
         value:
-          - $(tasks.build-disk-images.results.ARTIFACT_TAGS)
+          - $(tasks.build-disk-images.results.ARTIFACT_TAGS[*])
     results:
     - name: IMAGE_URL
       value: $(tasks.build-disk-image-index.results.IMAGE_URL)
