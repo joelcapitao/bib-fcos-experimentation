@@ -36,8 +36,8 @@ spec:
     value: quay.io/fedora/fedora-coreos:rawhide
   - name: build-platforms
     value:
-      - linux/x86_64
-      - linux/arm64
+      - linux-root/arm64
+      - linux-root/amd64
   pipelineSpec:
     description: |
       This pipeline builds Fedora CoreOS disk images (qemu, metal, etc.) for
