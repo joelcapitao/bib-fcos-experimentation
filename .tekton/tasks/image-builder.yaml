@@ -141,7 +141,8 @@ spec:
         "platform": "linux/amd64"}. "digest" is the digest of the artifact
         manifest itself; "ref" is a temporary tag pointing to a one-entry
         index wrapping it. Used by build-disk-image-index to assemble the
-        final manifest index.
+        final manifest index. Excludes the separately published KubeVirt
+        container-disk image.
     - name: BUILD_REPORT
       description: >
         JSON object reporting the build status of each artifact:
@@ -546,6 +547,14 @@ spec:
               fi
               ;;
             metal) IMAGE_TYPE="raw";   EXT="raw";   FILETYPE="raw.gzip" ;;
+            kubevirt)
+              if [ "${ARCH}" != "x86_64" ]; then
+                echo "INFO: KubeVirt builds currently support x86_64 only"
+                BUILD_REPORT=$(echo "$BUILD_REPORT" | jq -c '.skipped += ["kubevirt"]')
+                continue
+              fi
+              IMAGE_TYPE="qcow2"; EXT="qcow2"; FILETYPE="qcow2"
+              ;;
             *)     IMAGE_TYPE="qcow2"; EXT="qcow2"; FILETYPE="qcow2" ;;
           esac
           MEDIA_TYPE="application/vnd.diskimage.${artifact}.${FILETYPE}"
@@ -590,6 +599,27 @@ spec:
           if [ -z "${DISK_FILE}" ]; then
             echo "ERROR: No ${EXT} file found for ${artifact}"
             BUILD_REPORT=$(echo "$BUILD_REPORT" | jq -c ".failed += [\"$artifact\"]")
+            continue
+          fi
+
+          # Package and publish the KubeVirt container disk directly with Buildah.
+          if [ "${artifact}" = "kubevirt" ]; then
+            ARTIFACT_TAG="${OUTPUT_IMAGE}-kubevirt"
+            if (
+              CONTAINER=$(buildah from --arch amd64 --os linux scratch) &&
+              trap 'buildah rm "${CONTAINER}" >/dev/null' EXIT &&
+              buildah copy --chown=107:107 --chmod=0444 "${CONTAINER}" "${DISK_FILE}" /disk/disk.qcow2 &&
+              buildah config --user 107 --label "org.opencontainers.image.base.name=${SOURCE_IMAGE}" "${CONTAINER}" &&
+              buildah commit --format oci --timestamp 0 \
+                --authfile "${BUILD_DIR}/.docker/config.json" \
+                "${CONTAINER}" "docker://${ARTIFACT_TAG}"
+            ); then
+              echo "SUCCESS: KubeVirt container disk pushed to ${ARTIFACT_TAG}"
+              BUILD_REPORT=$(echo "$BUILD_REPORT" | jq -c '.built += ["kubevirt"]')
+            else
+              echo "ERROR: Failed to package or push KubeVirt"
+              BUILD_REPORT=$(echo "$BUILD_REPORT" | jq -c '.failed += ["kubevirt"]')
+            fi
             continue
           fi
 
