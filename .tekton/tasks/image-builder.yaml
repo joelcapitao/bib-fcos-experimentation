@@ -497,7 +497,7 @@ spec:
           IMAGE_BUILDER_ARGS=()
           case "${artifact}" in
             qemu)  IMAGE_TYPE="qcow2"; EXT="qcow2"; MEDIA_TYPE="application/vnd.diskimage.qcow2" ;;
-            openstack)
+            openstack|proxmoxve)
               IMAGE_TYPE="qcow2"; EXT="qcow2"; MEDIA_TYPE="application/vnd.diskimage.qcow2"
               if [ "${ARCH}" = "x86_64" ]; then
                 # The blueprint supplies rw and the platform's console order.
