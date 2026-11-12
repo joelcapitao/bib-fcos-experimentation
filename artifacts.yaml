@@ -14,6 +14,7 @@ default_artifacts:
   s390x: []
   x86_64:
     - openstack
+    - proxmoxve
     # - aliyun
     # - applehv
     # - aws
@@ -28,7 +29,6 @@ default_artifacts:
     # - kubevirt
     # - nutanix
     # - oraclecloud
-    # - proxmoxve
     # - virtualbox
     # - vmware
     # - vultr
