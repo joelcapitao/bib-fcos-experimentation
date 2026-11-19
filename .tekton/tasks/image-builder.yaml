@@ -554,6 +554,7 @@ spec:
                 continue
               fi
               IMAGE_TYPE="qcow2"; EXT="qcow2"; FILETYPE="qcow2"
+              IMAGE_BUILDER_ARGS+=(--bootc-no-default-kernel-args)
               ;;
             *)     IMAGE_TYPE="qcow2"; EXT="qcow2"; FILETYPE="qcow2" ;;
           esac
