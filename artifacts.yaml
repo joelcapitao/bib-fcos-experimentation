@@ -7,38 +7,28 @@ default_artifacts:
   all:
     - qemu
     - metal
-    - metal4k
-    - live
-    - openstack
-  aarch64:
-    - applehv
-    - aws
-    - azure
-    - gcp
-    - hetzner
-    - hyperv
-    - oraclecloud
-  ppc64le:
-    - powervs
-  s390x:
-    - ibmcloud
-    - kubevirt
+    # - metal4k
+    # - live
+  aarch64: []
+  ppc64le: []
+  s390x: []
   x86_64:
-    - aliyun
-    - applehv
-    - aws
-    - azure
-    - azurestack
-    - digitalocean
-    - exoscale
-    - gcp
-    - hetzner
-    - hyperv
-    - ibmcloud
-    - kubevirt
-    - nutanix
-    - oraclecloud
-    - proxmoxve
-    - virtualbox
-    - vmware
-    - vultr
+    - openstack
+    # - aliyun
+    # - applehv
+    # - aws
+    # - azure
+    # - azurestack
+    # - digitalocean
+    # - exoscale
+    # - gcp
+    # - hetzner
+    # - hyperv
+    # - ibmcloud
+    # - kubevirt
+    # - nutanix
+    # - oraclecloud
+    # - proxmoxve
+    # - virtualbox
+    # - vmware
+    # - vultr
