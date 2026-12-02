@@ -8,7 +8,7 @@ name = "Fedora CoreOS"
 empty = true
 
 [customizations.kernel]
-append = "mitigations=auto,nosmt $ignition_firstboot ignition.platform.id=oraclecloud console=ttyS0,115200"
+append = "rw mitigations=auto,nosmt $ignition_firstboot ignition.platform.id=oraclecloud console=ttyS0,115200"
 
 [customizations.bootloader]
 
