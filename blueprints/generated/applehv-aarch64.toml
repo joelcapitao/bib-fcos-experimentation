@@ -8,7 +8,7 @@ name = "Fedora CoreOS"
 empty = true
 
 [customizations.kernel]
-append = "mitigations=auto,nosmt ignition.platform.id=applehv console=tty0 console=hvc0"
+append = "rw mitigations=auto,nosmt ignition.platform.id=applehv console=tty0 console=hvc0"
 
 [customizations.bootloader]
 

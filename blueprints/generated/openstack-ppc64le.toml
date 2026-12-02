@@ -8,4 +8,4 @@ name = "Fedora CoreOS"
 empty = true
 
 [customizations.kernel]
-append = "mitigations=auto,nosmt ignition.platform.id=openstack console=hvc0 console=tty0"
+append = "rw mitigations=auto,nosmt ignition.platform.id=openstack console=hvc0 console=tty0"

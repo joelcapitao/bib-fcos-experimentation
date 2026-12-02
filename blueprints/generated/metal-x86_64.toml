@@ -8,4 +8,4 @@ name = "Fedora CoreOS"
 empty = true
 
 [customizations.kernel]
-append = "mitigations=auto,nosmt $ignition_firstboot ignition.platform.id=metal"
+append = "rw mitigations=auto,nosmt $ignition_firstboot ignition.platform.id=metal"
