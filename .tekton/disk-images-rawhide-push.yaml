@@ -31,6 +31,8 @@ spec:
     value: fedora-coreos-rawhide
   - name: source-image
     value: quay.io/konflux-fedora/coreos-tenant/fedora-coreos-rawhide@sha256:73d78fe30e0a3e64d9da8e24e0e6953a5c63cd880b5ec9e59c7613f103108215
+  - name: bootc-target-ref
+    value: quay.io/fedora/fedora-coreos:rawhide
   pipelineSpec:
     description: |
       This pipeline builds Fedora CoreOS disk images (qemu, metal, etc.) for
@@ -64,6 +66,9 @@ spec:
       type: string
     - description: Fully qualified pullspec of the upstream FCOS bootc container image.
       name: source-image
+      type: string
+    - description: Bootc container reference recorded as the guest's update source.
+      name: bootc-target-ref
       type: string
     tasks:
     - name: init
@@ -115,6 +120,8 @@ spec:
         value: artifacts.yaml
       - name: SOURCE_IMAGE
         value: $(params.source-image)
+      - name: BOOTC_TARGET_REF
+        value: $(params.bootc-target-ref)
       - name: OUTPUT_IMAGE
         value: $(params.output-image)-linux-amd64
       - name: OUTPUT_NAME

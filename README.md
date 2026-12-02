@@ -123,6 +123,15 @@ cosa run -c --qemu-image output/fedora-coreos/fedora-coreos-rawhide.qcow2
 kola run --qemu-image output/fedora-coreos/fedora-coreos-rawhide.qcow2
 ```
 
+### Bootc update source in Tekton
+
+The image-builder task separates the installed content (`SOURCE_IMAGE`) from the
+guest's update origin (`BOOTC_TARGET_REF`) using image-builder's
+`--bootc-target-ref` option. Both rawhide pipelines retain their digest-pinned
+Konflux source and set `bootc-target-ref` to
+`quay.io/fedora/fedora-coreos:rawhide`, so future updates follow the official FCOS
+rawhide channel.
+
 ### Adding a new platform
 
 1. Create `blueprints/sources/<platform>/<arch>.toml` for each supported arch.
@@ -138,4 +147,3 @@ Console kargs follow the canonical FCOS
 [platforms.yaml](https://github.com/coreos/fedora-coreos-config/blob/testing-devel/platforms.yaml).
 
 ## Current Issues
-
