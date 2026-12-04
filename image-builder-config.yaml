@@ -1,4 +1,4 @@
 # Image Builder configuration
 # MintMaker will bump the digests in this file automatically.
-image-builder-cli: "ghcr.io/osbuild/image-builder@sha256:d15f3a203e0cd1bcd33dd4062f19844b8db71bd3832a5e7390731fd297a80ddd"
+image-builder-cli: "ghcr.io/osbuild/image-builder@sha256:9dc78be72c51ab332f6cc9407246de3b7cbcc09f90ac4782a38c5a0a7ce72e60"
 builder-image: "quay.io/bootc-devel/fedora-bootc-rawhide-standard@sha256:c0a2beea4d2979481ec33441c0bd4f32be04af40c68c1fd18a12b7c6330463b8"
