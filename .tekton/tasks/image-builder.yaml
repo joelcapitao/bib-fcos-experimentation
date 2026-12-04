@@ -19,6 +19,9 @@ metadata:
 
       Blueprints and disk layout are read directly from the cloned repository.
 
+      SOURCE_IMAGE determines the installed content, while BOOTC_TARGET_REF
+      determines the guest's bootc update source.
+
       These merged blueprints are generated from the layered source files
       in blueprints/sources/ (shared/base.toml, shared/<arch>.toml,
       <ARTIFACT>/<arch>.toml) by running
@@ -53,6 +56,14 @@ spec:
         the disk image from. This should be the image produced by the
         build-container-image task, e.g.
         quay.io/redhat-user-workloads/coreos-tenant/fcos-bootc:tag@sha256:...
+
+    - name: BOOTC_TARGET_REF
+      type: string
+      description: >
+        Fully qualified bootc container reference recorded for guest updates,
+        passed to image-builder via --bootc-target-ref independently of
+        SOURCE_IMAGE. Use a maintained registry tag to follow new releases,
+        e.g. quay.io/fedora/fedora-coreos:rawhide.
 
     - name: OUTPUT_IMAGE
       type: string
@@ -130,6 +141,8 @@ spec:
         value: $(params.PLATFORM)
       - name: SOURCE_IMAGE
         value: $(params.SOURCE_IMAGE)
+      - name: BOOTC_TARGET_REF
+        value: $(params.BOOTC_TARGET_REF)
       - name: OUTPUT_IMAGE
         value: $(params.OUTPUT_IMAGE)
       - name: IMAGE_BUILDER_CONFIG_FILE
@@ -176,6 +189,11 @@ spec:
       script: |
         #!/bin/bash
         set -euo pipefail
+
+        if [ -z "${BOOTC_TARGET_REF}" ]; then
+          echo "ERROR: BOOTC_TARGET_REF must specify the guest's bootc update source"
+          exit 1
+        fi
 
         # ------------------------------------------------------------------
         # Parse image-builder-config.yaml for image pullspecs
@@ -340,6 +358,7 @@ spec:
         export BUILD_DIR="${BUILD_DIR}"
         export OUTPUT_IMAGE="${OUTPUT_IMAGE}"
         export SOURCE_IMAGE="${SOURCE_IMAGE}"
+        export BOOTC_TARGET_REF="${BOOTC_TARGET_REF}"
         export BUILDER_IMAGE="${BUILDER_IMAGE}"
         export OUTPUT_NAME="${OUTPUT_NAME}"
         export IBC_IMAGE="${IBC_IMAGE}"
@@ -359,6 +378,7 @@ spec:
 
         echo "=== Build Configuration ==="
         echo "SOURCE_IMAGE:   ${SOURCE_IMAGE}"
+        echo "BOOTC_TARGET_REF: ${BOOTC_TARGET_REF}"
         echo "BUILDER_IMAGE:  ${BUILDER_IMAGE}"
         echo "OUTPUT_IMAGE:   ${OUTPUT_IMAGE}"
         echo "OUTPUT_NAME:    ${OUTPUT_NAME}"
@@ -508,6 +528,7 @@ spec:
             build "${IMAGE_TYPE}" \
             --bootc-build-ref "${BUILDER_IMAGE_LOCAL}" \
             --bootc-ref "${SOURCE_IMAGE_LOCAL}" \
+            --bootc-target-ref "${BOOTC_TARGET_REF}" \
             "${IMAGE_BUILDER_ARGS[@]}" \
             --blueprint "/repo/blueprints/generated/${artifact}-${ARCH}.toml" \
             --output-dir /output \
