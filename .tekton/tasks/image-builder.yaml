@@ -556,6 +556,12 @@ spec:
                 IMAGE_BUILDER_ARGS+=(--bootc-no-default-kernel-args)
               fi
               ;;
+            gcp)
+              IMAGE_TYPE="gce"; EXT="tar.gz"; MEDIA_TYPE="application/gzip"
+              if [ "${ARCH}" = "x86_64" ]; then
+                IMAGE_BUILDER_ARGS+=(--bootc-no-default-kernel-args)
+              fi
+              ;;
             metal) IMAGE_TYPE="raw";   EXT="raw";   MEDIA_TYPE="application/vnd.diskimage.raw.gzip" ;;
             *)     IMAGE_TYPE="qcow2"; EXT="qcow2"; MEDIA_TYPE="application/vnd.diskimage.qcow2" ;;
           esac
