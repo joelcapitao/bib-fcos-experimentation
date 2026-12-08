@@ -3,23 +3,33 @@ kind: Task
 metadata:
   name: build-disk-image-index
   labels:
-    app.kubernetes.io/version: "0.2"
+    app.kubernetes.io/version: "0.3"
     build.appstudio.redhat.com/build_type: disk-image
   annotations:
     tekton.dev/tags: "image-build, konflux, fcos"
     tekton.dev/description: >
-      Create an OCI index from image references (disk images and containers).
+      Create a flat OCI index from disk image artifacts and a container image.
 
-      This task takes image references (pushed by the image-builder task)
-      and assembles them into a single OCI manifest index. The IMAGES list
-      may contain both disk image ORAS artifacts (with custom platform
-      metadata os=<artifact>, architecture=<arch>) and regular container
-      images (with native platform os=linux, architecture=<arch>).
+      This task takes the ARTIFACTS results (JSON arrays) produced by the
+      image-builder task, plus an optional SOURCE_IMAGE container image, and
+      assembles them into a single OCI image index.
 
-      The final index allows pulling specific entries with:
-        oras pull --platform qemu/amd64 <registry>/<repo>:<tag>   (disk image)
-        oras pull --platform metal/arm64 <registry>/<repo>:<tag>  (disk image)
-        podman pull --platform linux/amd64 <registry>/<repo>:<tag> (container)
+      Each image-builder artifact tag points to a one-entry OCI index that
+      wraps the disk image artifact manifest (this is where buildah records
+      the platform). This task unwraps those indexes and copies each child
+      descriptor as is, so the final index references the artifact manifests
+      directly, with no intermediate index:
+        - disk images: mediaType application/vnd.oci.image.manifest.v1+json,
+          artifactType application/vnd.diskimage.<artifact>.<filetype>
+          (e.g. application/vnd.diskimage.qemu.qcow2) and a real platform
+          (os=linux, architecture=<arch>);
+        - container image: its per-architecture manifests with their native
+          platform and no artifactType.
+      Any reference living outside the target repository (typically
+      SOURCE_IMAGE) is copied into it with `skopeo copy --all
+      --preserve-digests` so that every manifest in the index lives next to
+      it. The index itself is built with jq and pushed with oras, so no
+      user namespace (and therefore no buildah) is required in the pod.
 
       Inspired by Konflux build-image-index task but adapted for mixed
       disk image artifacts and container images.
@@ -34,12 +44,22 @@ spec:
     - name: IMAGES
       type: array
       description: >
-        List of image references to include in the index.
-        Each element can be a single tag/pullspec or a comma-separated list
-        (as produced by the image-builder task's ARTIFACT_TAGS result).
-        For example: ["repo:tag-qemu,repo:tag-metal,quay.io/fedora/fedora-coreos:rawhide"]
-        All references are flattened into a single list before creating
-        the index. Each reference must already exist in its registry.
+        List of JSON arrays, as produced by the image-builder task's ARTIFACTS
+        result (one per architecture when run in a matrix). Each array element
+        is an object with at least a "ref" key holding an image reference,
+        e.g. [{"name":"qemu","ref":"repo:tag-linux-amd64-qemu",
+        "digest":"sha256:...","artifactType":"application/vnd.diskimage.qemu.qcow2",
+        "platform":"linux/amd64"}].
+        All arrays are merged and duplicate references are dropped. Each
+        reference must already exist in its registry.
+
+    - name: SOURCE_IMAGE
+      type: string
+      default: ""
+      description: >
+        Optional container image pullspec whose manifests (all architectures)
+        are added to the index alongside the disk images. It is copied into
+        the target repository when the index is pushed.
 
     - name: TLSVERIFY
       type: string
@@ -51,9 +71,9 @@ spec:
       type: string
       default: "true"
       description: >
-        Build an image index even if IMAGES contains only one element.
-        If false and only one image is provided, that image reference is
-        forwarded directly to the results.
+        Build an image index even if there is only one image reference
+        (IMAGES plus SOURCE_IMAGE). If false and only one image is provided,
+        that image reference is forwarded directly to the results.
 
   results:
     - name: IMAGE_DIGEST
@@ -66,12 +86,16 @@ spec:
         and the digest (e.g. quay.io/org/repo@sha256:abc123...).
     - name: IMAGES
       description: >
-        Comma-separated list of all artifact tags referenced by the index.
+        JSON array of the artifacts referenced by the index: the merged
+        image-builder ARTIFACTS entries, followed by
+        {"name":"source","ref":<SOURCE_IMAGE>} when SOURCE_IMAGE is set.
 
   stepTemplate:
     env:
       - name: IMAGE
         value: $(params.IMAGE)
+      - name: SOURCE_IMAGE
+        value: $(params.SOURCE_IMAGE)
       - name: TLSVERIFY
         value: $(params.TLSVERIFY)
       - name: ALWAYS_BUILD_INDEX
@@ -82,7 +106,7 @@ spec:
       image: quay.io/konflux-ci/task-runner:4.0.0@sha256:ab7440e1101af1ff0418e16badede2f1590664d3189099030bf3f782371bd9da
       computeResources:
         limits:
-          memory: 512Mi
+          memory: 1Gi
         requests:
           cpu: 100m
           memory: 256Mi
@@ -93,120 +117,197 @@ spec:
 
         echo "=== Build Disk Image Index ==="
         echo "IMAGE: ${IMAGE}"
+        echo "SOURCE_IMAGE: ${SOURCE_IMAGE}"
         echo "TLSVERIFY: ${TLSVERIFY}"
         echo "ALWAYS_BUILD_INDEX: ${ALWAYS_BUILD_INDEX}"
         echo "Input arguments: $@"
 
-        # Flatten comma-separated tags into a single array.
-        # Each argument may be a single ref or a CSV list from image-builder's
-        # ARTIFACT_TAGS result (e.g. "repo:tag-qemu,repo:tag-metal,quay.io/fedora/fedora-coreos:rawhide").
-        ARTIFACT_TAGS=()
-        for arg in "$@"; do
-          IFS=',' read -ra TAGS <<< "${arg}"
-          ARTIFACT_TAGS+=("${TAGS[@]}")
-        done
-        TAG_COUNT=${#ARTIFACT_TAGS[@]}
-
-        echo "Flattened image references (${TAG_COUNT}):"
-        printf '  - %s\n' "${ARTIFACT_TAGS[@]}"
-
-        # Build TLS args
-        TLS_ARGS=""
-        if [ "${TLSVERIFY}" != "true" ]; then
-          TLS_ARGS="--insecure"
-        fi
-
-        # Login to registry with oras
-        # Quay registries require explicit oras login before pushing.
-        REGISTRY_HOST=$(echo "${IMAGE}" | cut -d'/' -f1)
-        REGISTRY_PATH="${IMAGE%%:*}"
-        echo "=== Logging into registry ${REGISTRY_HOST} with oras ==="
-        echo "Looking up auth for: ${REGISTRY_PATH}"
-
         DOCKER_CONFIG="$HOME/.docker/config.json"
-        AUTH_B64=$(jq -r ".auths[\"${REGISTRY_PATH}\"].auth // empty" "${DOCKER_CONFIG}")
 
-        if [ -n "${AUTH_B64}" ]; then
-          AUTH_DECODED=$(echo "${AUTH_B64}" | base64 -d)
-          ORAS_USER="${AUTH_DECODED%%:*}"
-          ORAS_PASS="${AUTH_DECODED#*:}"
+        # Merge the ARTIFACTS arrays produced by image-builder (one per
+        # architecture when run as a matrix), dropping duplicate entries
+        # (first one wins). Dedup is by .ref here: image-builder pushes each
+        # artifact under a unique tag, so an identical ref is always the same
+        # pushed artifact. The index children are deduplicated by .digest
+        # later, once the refs have been unwrapped.
+        ARTIFACTS_JSON=$(printf '%s\n' "$@" | jq -sc '
+          add // []
+          | reduce .[] as $a ([];
+              if any(.[]; .ref == $a.ref) then . else . + [$a] end)')
+        mapfile -t REFS < <(echo "${ARTIFACTS_JSON}" | jq -r '.[].ref')
 
-          echo "${ORAS_PASS}" | oras login \
-            --registry-config "${DOCKER_CONFIG}" \
-            --username "${ORAS_USER}" \
-            --password-stdin \
-            "${REGISTRY_HOST}"
-          echo "Login successful."
-        else
-          echo "WARNING: No auth found for ${REGISTRY_PATH} in ${DOCKER_CONFIG}"
-          echo "Available registries:"
-          jq -r '.auths | keys[]' "${DOCKER_CONFIG}"
+        # IMAGES result: merged artifacts followed by the source container image
+        RESULT_IMAGES="${ARTIFACTS_JSON}"
+        if [ -n "${SOURCE_IMAGE}" ]; then
+          RESULT_IMAGES=$(echo "${ARTIFACTS_JSON}" | jq -c --arg ref "${SOURCE_IMAGE}" \
+            '. + [{name: "source", ref: $ref}]')
         fi
 
-        # ------------------------------------------------------------------
-        # Copy cross-repo references into the target repository.
-        # oras manifest index create requires all manifests to live in the
-        # same repository. Any reference whose repo differs from IMAGE is
-        # copied with skopeo and replaced by its new local tag.
-        # ------------------------------------------------------------------
-        TARGET_REPO="${IMAGE%%:*}"
-        for i in "${!ARTIFACT_TAGS[@]}"; do
-          REF="${ARTIFACT_TAGS[$i]}"
-          REF_REPO="${REF%%:*}"
-          REF_REPO="${REF_REPO%%@*}"
-          if [ "${REF_REPO}" != "${TARGET_REPO}" ]; then
-            # Extract architecture from the image manifest using skopeo inspect
-            REF_ARCH=$(skopeo inspect --authfile "${DOCKER_CONFIG}" "docker://${REF}" | jq -r '.Architecture')
+        ALL_REFS=("${REFS[@]}")
+        if [ -n "${SOURCE_IMAGE}" ]; then
+          ALL_REFS+=("${SOURCE_IMAGE}")
+        fi
+        REF_COUNT=${#ALL_REFS[@]}
 
-            # Build short local tag: linux-<arch>
-            LOCAL_TAG="${IMAGE}-linux-${REF_ARCH}"
-            echo "=== Copying cross-repo image ${REF} -> ${LOCAL_TAG} ==="
-            skopeo copy --authfile "${DOCKER_CONFIG}" \
-              "docker://${REF}" "docker://${LOCAL_TAG}"
-            ARTIFACT_TAGS[$i]="${LOCAL_TAG}"
-          fi
-        done
+        echo "Image references (${REF_COUNT}):"
+        printf '  - %s\n' "${ALL_REFS[@]}"
 
-        # Handle single tag case
-        if [ "${TAG_COUNT}" -eq 1 ] && [ "${ALWAYS_BUILD_INDEX}" != "true" ]; then
+        if [ "${REF_COUNT}" -eq 0 ]; then
+          echo "ERROR: no image references provided"
+          exit 1
+        fi
+
+        # Handle single reference case
+        if [ "${REF_COUNT}" -eq 1 ] && [ "${ALWAYS_BUILD_INDEX}" != "true" ]; then
           echo "Only one image reference provided and ALWAYS_BUILD_INDEX is not true."
           echo "Forwarding single reference to results."
 
-          SINGLE_TAG="${ARTIFACT_TAGS[0]}"
+          SINGLE_REF="${ALL_REFS[0]}"
 
-          # Fetch the digest
-          TAG_DIGEST=$(oras manifest fetch --registry-config "$HOME/.docker/config.json" ${TLS_ARGS} "${SINGLE_TAG}" --descriptor | jq -r '.digest')
+          skopeo inspect --raw --authfile "${DOCKER_CONFIG}" \
+            --tls-verify="${TLSVERIFY}" "docker://${SINGLE_REF}" > /tmp/single-manifest.json
+          REF_DIGEST=$(skopeo manifest-digest /tmp/single-manifest.json)
 
-          echo -n "${SINGLE_TAG}" | tee "$(results.IMAGE_URL.path)"
-          echo -n "${TAG_DIGEST}" | tee "$(results.IMAGE_DIGEST.path)"
-          echo -n "${SINGLE_TAG}@${TAG_DIGEST}" | tee "$(results.IMAGE_REF.path)"
-          echo -n "${SINGLE_TAG}" | tee "$(results.IMAGES.path)"
+          echo -n "${SINGLE_REF}" | tee "$(results.IMAGE_URL.path)"
+          echo -n "${REF_DIGEST}" | tee "$(results.IMAGE_DIGEST.path)"
+          echo -n "${SINGLE_REF}@${REF_DIGEST}" | tee "$(results.IMAGE_REF.path)"
+          echo -n "${RESULT_IMAGES}" | tee "$(results.IMAGES.path)"
           exit 0
         fi
 
-        echo "=== Creating OCI index from ${TAG_COUNT} image references ==="
+        echo "=== Creating OCI index from ${REF_COUNT} image references ==="
 
-        echo "Creating index at ${IMAGE} from: ${ARTIFACT_TAGS[*]}"
+        TLS_ARGS=(--tls-verify="${TLSVERIFY}")
+        ORAS_ARGS=()
+        if [ "${TLSVERIFY}" = "false" ]; then
+          ORAS_ARGS+=(--insecure)
+        fi
 
-        oras manifest index create --registry-config "$HOME/.docker/config.json" ${TLS_ARGS} \
-          "${IMAGE}" \
-          "${ARTIFACT_TAGS[@]}"
+        # Drop the tag from "repo:tag@sha256:..." (skopeo rejects both).
+        normalize_ref() {
+          local ref="$1" base last
+          if [[ "${ref}" == *@* ]]; then
+            base="${ref%%@*}"
+            last="${base##*/}"
+            echo "${base%"${last}"}${last%%:*}@${ref#*@}"
+          else
+            echo "${ref}"
+          fi
+        }
 
-        echo "=== Index created at ${IMAGE} ==="
+        # Repository part of a reference, without tag or digest.
+        repo_of() {
+          local ref="${1%%@*}" last
+          last="${ref##*/}"
+          echo "${ref%"${last}"}${last%%:*}"
+        }
 
-        # Get the index digest
-        INDEX_DIGEST=$(oras manifest fetch --registry-config "$HOME/.docker/config.json" ${TLS_ARGS} "${IMAGE}" --descriptor | jq -r '.digest')
+        TARGET_REPO=$(repo_of "${IMAGE}")
+        TARGET_LAST="${IMAGE%%@*}"
+        TARGET_LAST="${TARGET_LAST##*/}"
+        if [[ "${TARGET_LAST}" == *:* ]]; then
+          TARGET_TAG="${TARGET_LAST#*:}"
+        else
+          TARGET_TAG="latest"
+        fi
 
+        # Collect the child descriptors of every reference. Indexes are
+        # unwrapped and their children copied as is (platform and
+        # artifactType included); a plain manifest becomes a single child.
+        DESCRIPTORS=()
+        IDX=0
+        for REF in "${ALL_REFS[@]}"; do
+          SRC=$(normalize_ref "${REF}")
+          echo "=== Processing ${SRC} ==="
+
+          skopeo inspect --raw --authfile "${DOCKER_CONFIG}" "${TLS_ARGS[@]}" \
+            "docker://${SRC}" > /tmp/ref-manifest.json
+
+          # Child manifests must exist in the target repository before the
+          # index referencing them can be pushed.
+          if [ "$(repo_of "${SRC}")" != "${TARGET_REPO}" ]; then
+            EXT_TAG="${TARGET_TAG}-ext-${IDX}"
+            echo "Copying ${SRC} to ${TARGET_REPO}:${EXT_TAG}"
+            skopeo copy --all --preserve-digests \
+              --authfile "${DOCKER_CONFIG}" "${TLS_ARGS[@]}" \
+              "docker://${SRC}" "docker://${TARGET_REPO}:${EXT_TAG}"
+          fi
+
+          if jq -e '.manifests' /tmp/ref-manifest.json > /dev/null; then
+            DESCRIPTORS+=("$(jq -c '.manifests' /tmp/ref-manifest.json)")
+          else
+            MEDIA_TYPE=$(jq -r '.mediaType // "application/vnd.oci.image.manifest.v1+json"' /tmp/ref-manifest.json)
+            ARTIFACT_TYPE=$(jq -r '.artifactType // ""' /tmp/ref-manifest.json)
+            PLATFORM=$(skopeo inspect --config --authfile "${DOCKER_CONFIG}" "${TLS_ARGS[@]}" \
+              "docker://${SRC}" 2>/dev/null \
+              | jq -c '{os, architecture, variant} | with_entries(select(.value != null and .value != ""))' \
+              || echo '{}')
+            DESCRIPTORS+=("$(jq -nc \
+              --arg mt "${MEDIA_TYPE}" \
+              --arg digest "$(skopeo manifest-digest /tmp/ref-manifest.json)" \
+              --argjson size "$(wc -c < /tmp/ref-manifest.json)" \
+              --arg at "${ARTIFACT_TYPE}" \
+              --argjson platform "${PLATFORM}" \
+              '[{mediaType: $mt, digest: $digest, size: $size}
+                + (if $at != "" then {artifactType: $at} else {} end)
+                + (if ($platform | has("architecture")) then {platform: $platform} else {} end)]')")
+          fi
+          IDX=$((IDX + 1))
+        done
+
+        # Dedup the child descriptors by .digest: once the wrapping indexes
+        # are unwrapped the descriptors carry no ref anymore, and the same
+        # manifest may be reachable through several refs (e.g. an artifact
+        # also present in SOURCE_IMAGE, or the same artifact pushed under
+        # two different tags). An OCI index must reference each manifest
+        # only once, so the digest is the authoritative identity here.
+        printf '%s\n' "${DESCRIPTORS[@]}" | jq -sc '
+          {
+            schemaVersion: 2,
+            mediaType: "application/vnd.oci.image.index.v1+json",
+            manifests: (add | reduce .[] as $d ([];
+                          if any(.[]; .digest == $d.digest) then . else . + [$d] end))
+          }' > /tmp/index.json
+
+        echo "=== Index content ==="
+        jq . /tmp/index.json
+
+        # oras only looks up credentials by registry host, whereas skopeo
+        # resolves repository-scoped keys (quay.io/org/ns/repo) too. Build a
+        # config where the best matching entry is keyed by the registry host.
+        # The best match is found by walking up the path hierarchy from the
+        # target repository (quay.io/org/ns/repo -> quay.io/org/ns ->
+        # quay.io/org -> quay.io), stripping one path component at a time
+        # until a key matches, mirroring skopeo's longest-prefix match.
+        ORAS_CONFIG=/tmp/oras-config.json
+        REGISTRY="${TARGET_REPO%%/*}"
+        KEY="${TARGET_REPO}"
+        while ! jq -e --arg k "${KEY}" '.auths[$k]' "${DOCKER_CONFIG}" > /dev/null 2>&1; do
+          if [[ "${KEY}" != */* ]]; then
+            echo "ERROR: no credentials for ${TARGET_REPO} in ${DOCKER_CONFIG}"
+            echo "Available keys: $(jq -r '.auths | keys | join(", ")' "${DOCKER_CONFIG}")"
+            exit 1
+          fi
+          KEY="${KEY%/*}"
+        done
+        echo "Using credentials stored under '${KEY}' for ${REGISTRY}"
+        jq -c --arg k "${KEY}" --arg reg "${REGISTRY}" \
+          '{auths: {($reg): .auths[$k]}}' "${DOCKER_CONFIG}" > "${ORAS_CONFIG}"
+
+        echo "=== Pushing index to ${IMAGE} ==="
+        oras manifest push "${ORAS_ARGS[@]}" \
+          --registry-config "${ORAS_CONFIG}" \
+          --media-type application/vnd.oci.image.index.v1+json \
+          "${IMAGE}" /tmp/index.json
+
+        INDEX_DIGEST="sha256:$(sha256sum /tmp/index.json | cut -d' ' -f1)"
         echo "INDEX_DIGEST: ${INDEX_DIGEST}"
 
         # Write results
         echo -n "${IMAGE}" | tee "$(results.IMAGE_URL.path)"
         echo -n "${INDEX_DIGEST}" | tee "$(results.IMAGE_DIGEST.path)"
         echo -n "${IMAGE}@${INDEX_DIGEST}" | tee "$(results.IMAGE_REF.path)"
-
-        # Build comma-separated list of all references in the index
-        IMAGES_CSV=$(IFS=,; echo "${ARTIFACT_TAGS[*]}")
-        echo -n "${IMAGES_CSV}" | tee "$(results.IMAGES.path)"
+        echo -n "${RESULT_IMAGES}" | tee "$(results.IMAGES.path)"
 
         echo ""
         echo "=== Done ==="
