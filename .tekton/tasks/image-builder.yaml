@@ -3,7 +3,7 @@ kind: Task
 metadata:
   name: image-builder
   labels:
-    app.kubernetes.io/version: "0.2"
+    app.kubernetes.io/version: "0.3"
     build.appstudio.redhat.com/build_type: disk-image
   annotations:
     tekton.dev/tags: "image-build, konflux, fcos"
@@ -14,8 +14,11 @@ metadata:
       This task builds all artifacts defined in artifacts.yaml for a
       single architecture in the same VM. The artifact list is derived from
       default_artifacts.all merged with default_artifacts.<arch>. Each artifact
-      is pushed individually as an OCI artifact with a config JSON carrying
-      platform metadata (os=<artifact>, architecture=<arch>).
+      is pushed individually as an OCI artifact with an artifact type of the form
+      application/vnd.diskimage.<artifact>.<filetype> (e.g.
+      application/vnd.diskimage.qemu.qcow2) that identifies the disk image
+      variant, and a real platform (os=linux, architecture=<arch>) set via
+      `buildah manifest add --arch/--os` that identifies the architecture.
 
       Blueprints and disk layout are read directly from the cloned repository.
 
@@ -30,9 +33,13 @@ metadata:
       stay in sync with the source layers.
 
       Each disk image is pushed as a separate OCI artifact with a tag of
-      <OUTPUT_IMAGE>-<artifact> and an OCI config JSON containing the platform
-      metadata (architecture, os). The build-disk-image-index task is then
-      responsible for assembling these into a single OCI index.
+      <OUTPUT_IMAGE>-linux-<arch>-<artifact>, an artifact type identifying
+      the disk image variant, and a platform identifying the architecture.
+      The tag points to a one-entry index wrapping the artifact manifest
+      (buildah stores the platform there). The ARTIFACTS result lists every
+      pushed artifact with its ref, digest, artifactType and platform.
+      The build-disk-image-index task is then responsible for flattening
+      these into a single OCI index.
 
       Artifacts without blueprints for the target arch are silently skipped.
       If one artifact fails to build, the task continues with the others (best-effort).
@@ -72,19 +79,13 @@ spec:
         the target architecture and artifact name; the pipeline assembles those
         artifacts into the final index.
 
-    - name: ORAS_IMAGE
-      type: string
-      default: "ghcr.io/oras-project/oras:v1.3.0@sha256:6ce045ce069a89934d6666b8b49f9c4c0145201bd6de6dbe2aee267814c55468"
-      description: >
-        OCI image for the oras CLI tool, used to push artifacts with custom
-        platform metadata and create the OCI index.
-
     - name: TASK_RUNNER_IMAGE
       type: string
       default: "quay.io/konflux-ci/task-runner:4.0.0@sha256:ab7440e1101af1ff0418e16badede2f1590664d3189099030bf3f782371bd9da"
       description: >
         OCI image providing CLI tools not available on the build
-        host, so it they are run through podman. Input is passed through stdin.
+        host (e.g. jq and buildah), so they are run through podman.
+        jq input is passed through stdin.
 
     - name: SOURCE_ARTIFACT
       type: string
@@ -122,20 +123,25 @@ spec:
     - name: STORAGE_DRIVER
       type: string
       default: vfs
-      description: Storage driver to configure for buildah when pushing results.
+      description: >
+        Storage driver used by buildah (run in the task-runner container on
+        the build host) when assembling and pushing the artifact manifests.
 
   results:
     - name: IMAGE_URL
       description: >
         Base image repository and tag (OUTPUT_IMAGE). Individual artifacts
         are pushed as <IMAGE_URL>-<artifact> (e.g. repo:tag-qemu).
-    - name: ARTIFACT_TAGS
+    - name: ARTIFACTS
       description: >
-        Comma-separated list of image references for the OCI index.
-        Includes individual disk image artifact tags pushed to the registry
-        (e.g. repo:tag-qemu,repo:tag-metal) and the SOURCE_IMAGE container
-        pullspec. Used by build-disk-image-index to assemble the final
-        manifest index.
+        JSON array describing each disk image artifact pushed to the registry.
+        Each element links the pushed image to its artifact type:
+        {"name": "qemu", "ref": "repo:tag-linux-amd64-qemu",
+        "digest": "sha256:...", "artifactType": "application/vnd.diskimage.qemu.qcow2",
+        "platform": "linux/amd64"}. "digest" is the digest of the artifact
+        manifest itself; "ref" is a temporary tag pointing to a one-entry
+        index wrapping it. Used by build-disk-image-index to assemble the
+        final manifest index.
     - name: BUILD_REPORT
       description: >
         JSON object reporting the build status of each artifact:
@@ -157,8 +163,6 @@ spec:
         value: $(params.OUTPUT_NAME)
       - name: STORAGE_DRIVER
         value: $(params.STORAGE_DRIVER)
-      - name: ORAS_IMAGE
-        value: $(params.ORAS_IMAGE)
       - name: TASK_RUNNER_IMAGE
         value: $(params.TASK_RUNNER_IMAGE)
       - name: ARTIFACTS_FILE
@@ -398,8 +402,8 @@ spec:
         export BUILDER_IMAGE="${BUILDER_IMAGE}"
         export OUTPUT_NAME="${OUTPUT_NAME}"
         export IBC_IMAGE="${IBC_IMAGE}"
-        export ORAS_IMAGE="${ORAS_IMAGE}"
         export TASK_RUNNER_IMAGE="${TASK_RUNNER_IMAGE}"
+        export STORAGE_DRIVER="${STORAGE_DRIVER}"
         export ARCH="${ARCH}"
         export OCI_ARCH="${OCI_ARCH}"
 
@@ -436,13 +440,27 @@ spec:
         sudo podman pull --authfile="${BUILD_DIR}/.docker/config.json" "${IBC_IMAGE}"
         sudo podman pull --authfile="${BUILD_DIR}/.docker/config.json" "${SOURCE_IMAGE}"
         sudo podman pull --authfile="${BUILD_DIR}/.docker/config.json" "${BUILDER_IMAGE}"
-        sudo podman pull --authfile="${BUILD_DIR}/.docker/config.json" "${ORAS_IMAGE}"
         sudo podman pull --authfile="${BUILD_DIR}/.docker/config.json" "${TASK_RUNNER_IMAGE}"
 
         # jq is not installed on the build host: run it in a container.
         # It only reads from stdin, e.g. `jq -r '.foo' < file` or `echo "$json" | jq .`
         jq() {
           sudo podman run --rm -i --pull=never --network=none --entrypoint jq "${TASK_RUNNER_IMAGE}" "$@"
+        }
+
+        # buildah is not installed on the build host either: run it in a container.
+        # BUILD_DIR is mounted at the same path so that --authfile and file
+        # arguments work unchanged. The container's storage lives in
+        # BUILD_DIR/tmp so that the manifest list created by `manifest create`
+        # is still there for `manifest add` and `manifest push`.
+        mkdir -p "${BUILD_DIR}/tmp/buildah-storage"
+        buildah() {
+          sudo podman run --rm --pull=never --user 0 \
+            --security-opt label=disable \
+            -v "${BUILD_DIR}:${BUILD_DIR}" \
+            -v "${BUILD_DIR}/tmp/buildah-storage:/var/lib/containers/storage" \
+            -e STORAGE_DRIVER="${STORAGE_DRIVER}" \
+            --entrypoint buildah "${TASK_RUNNER_IMAGE}" "$@"
         }
 
         # Tag images with local names to avoid multi-arch manifest list resolution issues.
@@ -474,58 +492,25 @@ spec:
         echo "CONFIG_GIT_URL: ${CONFIG_GIT_URL}"
         echo "CONFIG_GIT_REF: ${CONFIG_GIT_REF}"
 
-        # Build annotation flags for oras push (only include non-empty labels)
-        ORAS_ANNOTATIONS=()
+        # Build annotation flags for `buildah manifest add --artifact`
+        # (only include non-empty labels). --artifact-annotation sets the
+        # annotation directly on the created artifact manifest.
+        ARTIFACT_ANNOTATIONS=()
         if [ -n "${CONFIG_COMMIT}" ]; then
-          ORAS_ANNOTATIONS+=(--annotation "vcs-ref=${CONFIG_COMMIT}")
+          ARTIFACT_ANNOTATIONS+=(--artifact-annotation "vcs-ref=${CONFIG_COMMIT}")
         fi
         if [ -n "${CONFIG_GIT_URL}" ]; then
-          ORAS_ANNOTATIONS+=(--annotation "org.opencontainers.image.source=${CONFIG_GIT_URL}")
+          ARTIFACT_ANNOTATIONS+=(--artifact-annotation "org.opencontainers.image.source=${CONFIG_GIT_URL}")
         fi
         if [ -n "${CONFIG_GIT_REF}" ]; then
-          ORAS_ANNOTATIONS+=(--annotation "com.coreos.stream=${CONFIG_GIT_REF}")
+          ARTIFACT_ANNOTATIONS+=(--artifact-annotation "com.coreos.stream=${CONFIG_GIT_REF}")
         fi
 
-        # create the output dir (clean any leftovers from a previous run)
-        rm -rf "${BUILD_DIR}/output"
         mkdir "${BUILD_DIR}/output"
-
-        # Login to registry with oras
-        # oras requires explicit login for Quay registries
-        # Extract registry host and path from OUTPUT_IMAGE
-        # e.g., quay.io/konflux-fedora/coreos-tenant/disk-images-rawhide:tag
-        #   -> REGISTRY_HOST: quay.io
-        #   -> REGISTRY_PATH: quay.io/konflux-fedora/coreos-tenant/disk-images-rawhide
-        REGISTRY_HOST=$(echo "${OUTPUT_IMAGE}" | cut -d'/' -f1)
-        REGISTRY_PATH="${OUTPUT_IMAGE%%:*}"
-        echo "=== Logging into registry ${REGISTRY_HOST} with oras ==="
-        echo "Looking up auth for: ${REGISTRY_PATH}"
-
-        # Extract auth from config.json and decode it
-        # The config.json has format: {"auths": {"quay.io/org/repo": {"auth": "base64(user:pass)"}}}
-        AUTH_B64=$(jq -r ".auths[\"${REGISTRY_PATH}\"].auth // empty" < "${BUILD_DIR}/.docker/config.json")
-
-        if [ -n "${AUTH_B64}" ]; then
-          AUTH_DECODED=$(echo "${AUTH_B64}" | base64 -d)
-          ORAS_USER="${AUTH_DECODED%%:*}"
-          ORAS_PASS="${AUTH_DECODED#*:}"
-
-          echo "${ORAS_PASS}" | sudo podman run --rm -i \
-            -v "${BUILD_DIR}/.docker:/root/.docker:Z" \
-            "${ORAS_IMAGE}" \
-            login \
-            --username "${ORAS_USER}" \
-            --password-stdin \
-            "${REGISTRY_HOST}"
-        else
-          echo "WARNING: No auth found for ${REGISTRY_PATH} in config.json"
-          echo "Available registries:"
-          jq -r '.auths | keys[]' < "${BUILD_DIR}/.docker/config.json"
-        fi
 
         # Initialize build report
         BUILD_REPORT='{"built":[],"skipped":[],"failed":[]}'
-        BUILT_ARTIFACTS=()
+        ARTIFACTS_JSON='[]'
 
         # ------------------------------------------------------------------
         # Build each artifact
@@ -545,20 +530,25 @@ spec:
             continue
           fi
 
-          # Determine image type based on artifact
+          # Determine image type based on artifact.
+          # MEDIA_TYPE (used as the buildah --artifact-type) follows the scheme
+          # application/vnd.diskimage.<artifact>.<filetype> so that each
+          # entry in the resulting OCI index can be distinguished by its
+          # artifactType
           IMAGE_BUILDER_ARGS=()
           case "${artifact}" in
-            qemu)  IMAGE_TYPE="qcow2"; EXT="qcow2"; MEDIA_TYPE="application/vnd.diskimage.qcow2" ;;
+            qemu)  IMAGE_TYPE="qcow2"; EXT="qcow2"; FILETYPE="qcow2" ;;
             openstack|proxmoxve)
-              IMAGE_TYPE="qcow2"; EXT="qcow2"; MEDIA_TYPE="application/vnd.diskimage.qcow2"
+              IMAGE_TYPE="qcow2"; EXT="qcow2"; FILETYPE="qcow2"
               if [ "${ARCH}" = "x86_64" ]; then
                 # The blueprint supplies rw and the platform's console order.
                 IMAGE_BUILDER_ARGS+=(--bootc-no-default-kernel-args)
               fi
               ;;
-            metal) IMAGE_TYPE="raw";   EXT="raw";   MEDIA_TYPE="application/vnd.diskimage.raw.gzip" ;;
-            *)     IMAGE_TYPE="qcow2"; EXT="qcow2"; MEDIA_TYPE="application/vnd.diskimage.qcow2" ;;
+            metal) IMAGE_TYPE="raw";   EXT="raw";   FILETYPE="raw.gzip" ;;
+            *)     IMAGE_TYPE="qcow2"; EXT="qcow2"; FILETYPE="qcow2" ;;
           esac
+          MEDIA_TYPE="application/vnd.diskimage.${artifact}.${FILETYPE}"
 
           echo "IMAGE_TYPE: ${IMAGE_TYPE}"
           echo "MEDIA_TYPE: ${MEDIA_TYPE}"
@@ -603,40 +593,47 @@ spec:
             continue
           fi
 
-          # Push artifact with oras using a config JSON for platform metadata
+          # Push artifact with buildah. The disk image variant is identified
+          # by --artifact-type, and the real architecture is recorded via
+          # --arch so the final OCI index keeps a correct platform.
           ARTIFACT_TAG="${OUTPUT_IMAGE}-${artifact}"
-          echo "=== Pushing ${artifact} to ${ARTIFACT_TAG} with platform ${artifact}/${OCI_ARCH} ==="
+          echo "=== Pushing ${artifact} to ${ARTIFACT_TAG} (artifact-type ${MEDIA_TYPE}, platform linux/${OCI_ARCH}) ==="
 
-          # Get just the filename for oras
+          # Get just the filename for buildah
           DISK_FILENAME=$(basename "${DISK_FILE}")
 
-          # Generate OCI config JSON with platform metadata
-          # This allows `oras pull --platform <artifact>/<arch>` to work
-          CONFIG_FILE="${OUTPUT_DIR}/config-${artifact}-${OCI_ARCH}.json"
-          cat > "${CONFIG_FILE}" <<CONFIGEOF
-        {
-          "architecture": "${OCI_ARCH}",
-          "os": "${artifact}",
-          "rootfs": {
-            "type": "layers",
-            "diff_ids": []
-          },
-          "config": {}
-        }
-        CONFIGEOF
+          # We create an empty manifest list from scratch.
+          if ! buildah manifest create "${ARTIFACT_TAG}"; then
+            echo "ERROR: Failed to create manifest list for ${artifact}"
+            BUILD_REPORT=$(echo "$BUILD_REPORT" | jq -c ".failed += [\"$artifact\"]")
+            continue
+          fi
 
-          if ! sudo podman run --rm \
-            -v "${OUTPUT_DIR}:/output:Z" \
-            -v "${BUILD_DIR}/.docker:/root/.docker:Z" \
-            -w "/output" \
-            "${ORAS_IMAGE}" \
-            push \
-            --registry-config /root/.docker/config.json \
-            --artifact-type "${MEDIA_TYPE}" \
-            --config "$(basename "${CONFIG_FILE}"):application/vnd.oci.image.config.v1+json" \
-            "${ORAS_ANNOTATIONS[@]}" \
-            "${ARTIFACT_TAG}" \
-            "${DISK_FILENAME}"; then
+          # `manifest add` prints "<list image id>: <digest>" where digest is
+          # the one of the artifact manifest it creates (not of the wrapping index).
+          # buildah has no machine-readable output here, so the digest is
+          # grepped out of the human-readable message. This is fragile: if
+          # buildah ever changes its output format, the grep comes up empty
+          # and the artifact is reported as failed instead of pushed.
+          if ! ADD_OUTPUT=$(buildah manifest add --arch "${OCI_ARCH}" --os linux \
+              --artifact --artifact-type "${MEDIA_TYPE}" \
+              "${ARTIFACT_ANNOTATIONS[@]}" \
+              "${ARTIFACT_TAG}" \
+              "${OUTPUT_DIR}/${DISK_FILENAME}"); then
+
+            echo "ERROR: Failed to add ${artifact} artifact to manifest list"
+            BUILD_REPORT=$(echo "$BUILD_REPORT" | jq -c ".failed += [\"$artifact\"]")
+            continue
+          fi
+          ARTIFACT_DIGEST=$(echo "${ADD_OUTPUT}" | grep -oE 'sha256:[0-9a-f]{64}' | tail -n 1)
+          if [ -z "${ARTIFACT_DIGEST}" ]; then
+            echo "ERROR: Could not determine the digest of the ${artifact} artifact manifest from: ${ADD_OUTPUT}"
+            BUILD_REPORT=$(echo "$BUILD_REPORT" | jq -c ".failed += [\"$artifact\"]")
+            continue
+          fi
+
+          if ! buildah manifest push --authfile "${BUILD_DIR}/.docker/config.json" \
+              --all "${ARTIFACT_TAG}"; then
 
             echo "ERROR: Failed to push ${artifact}"
             BUILD_REPORT=$(echo "$BUILD_REPORT" | jq -c ".failed += [\"$artifact\"]")
@@ -645,7 +642,13 @@ spec:
 
           echo "SUCCESS: ${artifact} pushed to ${ARTIFACT_TAG}"
           BUILD_REPORT=$(echo "$BUILD_REPORT" | jq -c ".built += [\"$artifact\"]")
-          BUILT_ARTIFACTS+=("${artifact}")
+          ARTIFACTS_JSON=$(echo "$ARTIFACTS_JSON" | jq -c \
+            --arg name "${artifact}" \
+            --arg ref "${ARTIFACT_TAG}" \
+            --arg digest "${ARTIFACT_DIGEST}" \
+            --arg artifactType "${MEDIA_TYPE}" \
+            --arg platform "linux/${OCI_ARCH}" \
+            '. += [{name: $name, ref: $ref, digest: $digest, artifactType: $artifactType, platform: $platform}]')
         done
 
         echo ""
@@ -664,19 +667,11 @@ spec:
         # ------------------------------------------------------------------
         # Write results
         # ------------------------------------------------------------------
-        # Build comma-separated list: disk image artifact tags + SOURCE_IMAGE
-        ARTIFACT_TAGS=()
-        for artifact in "${BUILT_ARTIFACTS[@]}"; do
-          ARTIFACT_TAGS+=("${OUTPUT_IMAGE}-${artifact}")
-        done
-        # Append the source container image so the index includes it
-        ARTIFACT_TAGS+=("${SOURCE_IMAGE}")
-        ARTIFACT_TAGS_CSV=$(IFS=,; echo "${ARTIFACT_TAGS[*]}")
-
-        echo "=== Artifact tags: ${ARTIFACT_TAGS_CSV} ==="
+        echo "=== Artifacts ==="
+        echo "$ARTIFACTS_JSON" | jq .
 
         echo -n "${OUTPUT_IMAGE}" > "${BUILD_DIR}/tekton-results/IMAGE_URL"
-        echo -n "${ARTIFACT_TAGS_CSV}" > "${BUILD_DIR}/tekton-results/ARTIFACT_TAGS"
+        echo -n "${ARTIFACTS_JSON}" > "${BUILD_DIR}/tekton-results/ARTIFACTS"
         echo "$BUILD_REPORT" > "${BUILD_DIR}/tekton-results/BUILD_REPORT"
 
         echo "=== All done ==="
@@ -690,15 +685,6 @@ spec:
 
         on_build_host "$BUILD_DIR/scripts/script-build.sh"
         rsync "${RSYNC_ARGS[@]}" "${BUILD_HOST_PREFIX}$BUILD_DIR/tekton-results/" "/tekton/results/"
-
-        # ------------------------------------------------------------------
-        # Clean up all build artifacts on the build host to prevent stale
-        # files from interfering with subsequent runs (e.g. gzip refusing
-        # to overwrite an existing .gz file).
-        # ------------------------------------------------------------------
-        echo "[$(date --utc -Ins)] Cleaning up build artifacts on build host"
-        on_build_host "rm -rf ${BUILD_DIR}/output ${BUILD_DIR}/workspaces ${BUILD_DIR}/scripts ${BUILD_DIR}/tekton-results ${BUILD_DIR}/config.toml ${BUILD_DIR}/.docker ${BUILD_DIR}/entitlement ${BUILD_DIR}/activation-key ${BUILD_DIR}/tmp"
-        echo "[$(date --utc -Ins)] Cleanup complete"
 
   volumes:
     - name: workdir
