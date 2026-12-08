@@ -143,10 +143,14 @@ spec:
             '. + [{name: "source", ref: $ref}]')
         fi
 
-        ALL_REFS=("${REFS[@]}")
+        # The source container image goes first: tools such as skopeo pick the
+        # first manifest matching the platform, which must be the container
+        # image and not a disk image artifact.
+        ALL_REFS=()
         if [ -n "${SOURCE_IMAGE}" ]; then
           ALL_REFS+=("${SOURCE_IMAGE}")
         fi
+        ALL_REFS+=("${REFS[@]}")
         REF_COUNT=${#ALL_REFS[@]}
 
         echo "Image references (${REF_COUNT}):"
