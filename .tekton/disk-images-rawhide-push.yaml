@@ -30,7 +30,7 @@ spec:
   - name: output-name
     value: fedora-coreos-rawhide
   - name: source-image
-    value: quay.io/konflux-fedora/coreos-tenant/fedora-coreos-rawhide@sha256:02cd970f0aa0df92bfe0b5d738cee9b0bd7bafbb3783513e632a486a051fe9c6
+    value: quay.io/konflux-fedora/coreos-tenant/fedora-coreos-rawhide@sha256:6889dcd1b2f26a8ba2127660a359a490664421b88ad2f84944b7f46d543daf97
   - name: bootc-target-ref
     value: quay.io/fedora/fedora-coreos:rawhide
   - name: build-platforms
