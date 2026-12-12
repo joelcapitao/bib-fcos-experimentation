@@ -172,7 +172,7 @@ spec:
     # 1. Fetch the cloned repository from the OCI Trusted Artifact.
     # -------------------------------------------------------------------------
     - name: use-trusted-artifact
-      image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:59d4997c0d4ebfb2a93f52a942cae109b934c3dcac8a5252639ac8418f070783
+      image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:93ffa0e7bd692d2fd05f007b7d5992a55e62fb739a8172fb7f3705f8c0d6535a
       computeResources:
         limits:
           memory: 64Mi
