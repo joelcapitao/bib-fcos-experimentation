@@ -163,3 +163,26 @@ DIGEST=$(oras manifest fetch <registry>/<repo>:<tag> | \
 oras pull <registry>/<repo>@${DIGEST}
 ```
 
+Here is a quick bash function as a helper
+```bash
+disk_image_digest() (
+  set -o pipefail
+  local image_url="$1"
+  local arch="${2:-$(arch)}"
+  local image_type="${3:-qemu.qcow2}"
+
+  if [[ -z "$image_url" ]]; then
+    echo "Usage: disk_image_digest <image-url> [arch] [disk-image-type]" >&2
+    return 1
+  fi
+
+  oras manifest fetch "$image_url" |
+    jq -er \
+      --arg arch "$arch" \
+      --arg type "application/vnd.diskimage.${image_type}" \
+      '.manifests[]
+       | select(.platform.architecture == $arch and .artifactType == $type)
+       | .digest'
+)
+```
+
