@@ -15,6 +15,7 @@ default_artifacts:
   x86_64:
     - openstack
     - proxmoxve
+    - gcp
     # - aliyun
     # - applehv
     # - aws
@@ -22,7 +23,6 @@ default_artifacts:
     # - azurestack
     # - digitalocean
     # - exoscale
-    # - gcp
     # - hetzner
     # - hyperv
     # - ibmcloud
