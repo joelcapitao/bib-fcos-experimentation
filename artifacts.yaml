@@ -15,6 +15,7 @@ default_artifacts:
   x86_64:
     - openstack
     - proxmoxve
+    - kubevirt
     # - aliyun
     # - applehv
     # - aws
@@ -26,7 +27,6 @@ default_artifacts:
     # - hetzner
     # - hyperv
     # - ibmcloud
-    # - kubevirt
     # - nutanix
     # - oraclecloud
     # - virtualbox
